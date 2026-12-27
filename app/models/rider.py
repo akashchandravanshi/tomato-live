@@ -1,7 +1,15 @@
 
 """Rider persistence model."""
 
-from sqlalchemy import Boolean, Integer, String, CheckConstraint, false
+from sqlalchemy import (
+    Boolean,
+    CheckConstraint,
+    ForeignKey,
+    Integer,
+    String,
+    UniqueConstraint,
+    false,
+)
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.database.base import Base
@@ -25,11 +33,18 @@ class Rider(Base):
             "active_orders <= max_capacity",
             name="ck_riders_capacity_not_exceeded"
         ),
+        UniqueConstraint("user_id", name="uq_riders_user_id"),
     )
 
     id: Mapped[int] = mapped_column(
         Integer,
         primary_key=True
+    )
+
+    user_id: Mapped[int | None] = mapped_column(
+        Integer,
+        ForeignKey("users.id", name="fk_riders_user_id_users"),
+        nullable=True,
     )
 
     name: Mapped[str] = mapped_column(

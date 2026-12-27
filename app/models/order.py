@@ -1,21 +1,36 @@
 
 """Order persistence model."""
 
-from sqlalchemy import ForeignKey, Integer
+from datetime import datetime
+from decimal import Decimal
+
+from sqlalchemy import (
+    DateTime,
+    Enum as SQLAlchemyEnum,
+    ForeignKey,
+    Integer,
+    Numeric,
+    String,
+    UniqueConstraint,
+    func,
+)
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.database.base import Base
-
-from sqlalchemy import Enum as SQLAlchemyEnum
-
 from app.models.enums import OrderStatus
 
-from datetime import datetime
-from sqlalchemy import DateTime, func
+ORDER_IDEMPOTENCY_CONSTRAINT = "uq_orders_customer_idempotency_key"
 
 
 class Order(Base):
     __tablename__ = "orders"
+    __table_args__ = (
+        UniqueConstraint(
+            "customer_id",
+            "idempotency_key",
+            name=ORDER_IDEMPOTENCY_CONSTRAINT,
+        ),
+    )
 
     id: Mapped[int] = mapped_column(
         Integer,
@@ -27,9 +42,20 @@ class Order(Base):
         nullable=False
     )
 
+    idempotency_key: Mapped[str | None] = mapped_column(
+        String(255),
+        nullable=True,
+    )
+
     restaurant_id: Mapped[int] = mapped_column(
         ForeignKey("restaurants.id"),
         nullable=False
+    )
+
+    # Nullable until item/pricing rules are implemented; no price is inferred.
+    total: Mapped[Decimal | None] = mapped_column(
+        Numeric(12, 2),
+        nullable=True,
     )
 
     rider_id: Mapped[int | None] = mapped_column(

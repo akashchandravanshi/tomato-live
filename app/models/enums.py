@@ -1,6 +1,12 @@
 from enum import Enum
 
 
+class UserRole(str, Enum):
+    CUSTOMER = "CUSTOMER"
+    RESTAURANT = "RESTAURANT"
+    RIDER = "RIDER"
+
+
 class OrderStatus(str, Enum):
     PLACED = "PLACED"
     CONFIRMED = "CONFIRMED"

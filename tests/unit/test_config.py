@@ -8,7 +8,9 @@ from pydantic import SecretStr, ValidationError
 
 from app.core.config import (
     JWT_SECRET_PLACEHOLDER,
+    PAYMENT_WEBHOOK_SECRET_PLACEHOLDER,
     DatabaseSettings,
+    DispatchWorkerSettings,
     Settings,
     get_database_url,
 )
@@ -28,6 +30,8 @@ def isolate_environment(monkeypatch: pytest.MonkeyPatch) -> None:
         "REDIS_URL",
         "JWT_ALGORITHM",
         "ACCESS_TOKEN_EXPIRATION_MINUTES",
+        "EVAL_HOOKS_ENABLED",
+        "DISPATCH_JOB_MAX_FAILURES",
     ):
         monkeypatch.delenv(variable, raising=False)
 
@@ -40,6 +44,44 @@ def make_settings(**overrides: object) -> Settings:
 def test_missing_jwt_secret_is_rejected() -> None:
     with pytest.raises(ValidationError, match="jwt_secret_key"):
         make_settings()
+
+
+def test_hs256_jwt_algorithm_is_accepted() -> None:
+    settings = make_settings(
+        jwt_secret_key="test-only-jwt-secret-value-at-least-32-bytes",
+        jwt_algorithm="HS256",
+    )
+
+    assert settings.jwt_algorithm == "HS256"
+
+
+def test_dispatch_worker_failure_limit_is_bounded_without_app_secrets() -> None:
+    settings = DispatchWorkerSettings(_env_file=None)
+    assert settings.dispatch_job_max_failures == 5
+
+    with pytest.raises(ValidationError):
+        DispatchWorkerSettings(_env_file=None, dispatch_job_max_failures=0)
+
+
+def test_evaluation_hooks_require_an_explicit_environment_flag(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("EVAL_HOOKS_ENABLED", "true")
+
+    settings = make_settings(
+        jwt_secret_key="test-only-jwt-secret-value-at-least-32-bytes",
+    )
+
+    assert settings.eval_hooks_enabled is True
+
+
+@pytest.mark.parametrize("algorithm", ("HS384", "HS512", "RS256", "none", ""))
+def test_unsupported_jwt_algorithms_are_rejected(algorithm: str) -> None:
+    with pytest.raises(ValidationError, match="jwt_algorithm"):
+        make_settings(
+            jwt_secret_key="test-only-jwt-secret-value-at-least-32-bytes",
+            jwt_algorithm=algorithm,
+        )
 
 
 def test_empty_jwt_secret_is_rejected() -> None:
@@ -129,6 +171,14 @@ def test_whitespace_only_payment_webhook_secret_is_rejected() -> None:
         make_settings(
             jwt_secret_key=secrets.token_urlsafe(32),
             payment_webhook_secret="   ",
+        )
+
+
+def test_public_payment_webhook_placeholder_is_rejected() -> None:
+    with pytest.raises(ValidationError, match="documented placeholder"):
+        make_settings(
+            jwt_secret_key=secrets.token_urlsafe(32),
+            payment_webhook_secret=PAYMENT_WEBHOOK_SECRET_PLACEHOLDER,
         )
 
 
