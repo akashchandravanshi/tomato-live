@@ -2,10 +2,13 @@
 
 from datetime import datetime, timedelta, timezone
 from collections.abc import Iterator
+import logging
+from threading import Event
+from unittest.mock import MagicMock
 
 import pytest
 from sqlalchemy import Engine, create_engine, event, func, select
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, ProgrammingError
 from sqlalchemy.orm import Session, sessionmaker
 
 import app.models  # noqa: F401 - register all tables
@@ -467,13 +470,128 @@ def test_worker_rechecks_location_freshness_before_offer_creation(
 
 
 def test_safe_error_type_keeps_database_category_without_exception_text() -> None:
+    class FakeDriverError(Exception):
+        sqlstate = "42P01"
+
     try:
-        raise ValueError("sensitive parameter detail")
-    except ValueError as cause:
+        raise ProgrammingError(
+            "statement text must not be logged",
+            {},
+            FakeDriverError("sensitive parameter detail"),
+        )
+    except ProgrammingError as cause:
         try:
             raise DispatchWorkerPersistenceError(
                 "Dispatch job database transaction failed."
             ) from cause
         except DispatchWorkerPersistenceError as wrapped:
-            assert worker._safe_error_type(wrapped) == "ValueError"
+            assert wrapped.__cause__ is cause
+            assert worker._safe_error_type(wrapped) == "ProgrammingError"
+            assert worker._safe_sqlstate(wrapped) == "42P01"
             assert "sensitive parameter detail" not in worker._safe_error_type(wrapped)
+
+
+def test_claim_failure_logs_sqlstate_without_sql_or_parameter_text(
+    dispatch_world: tuple[Session, Engine, int, int, int, int],
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    _, engine, _, _, _, _ = dispatch_world
+    factory = sessionmaker(bind=engine, expire_on_commit=False)
+
+    class FakeDriverError(Exception):
+        sqlstate = "42P01"
+
+    def fail_before_claim(*args: object, **kwargs: object) -> bool:
+        try:
+            raise ProgrammingError(
+                "sensitive SQL and parameter detail",
+                {},
+                FakeDriverError("sensitive driver detail"),
+            )
+        except ProgrammingError as cause:
+            raise DispatchWorkerPersistenceError(
+                "Dispatch job database transaction failed."
+            ) from cause
+
+    monkeypatch.setattr(worker, "process_one_due_job", fail_before_claim)
+    assert process_due_jobs(session_factory=factory, batch_size=1) == 0
+
+    assert "error_type=ProgrammingError" in caplog.text
+    assert "sqlstate=42P01" in caplog.text
+    assert "sensitive SQL and parameter detail" not in caplog.text
+    assert "sensitive driver detail" not in caplog.text
+
+
+def test_startup_schema_diagnostic_logs_required_metadata_without_secrets(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level(logging.INFO)
+    engine = MagicMock()
+    connection = engine.connect.return_value.__enter__.return_value
+    identity = MagicMock()
+    identity.one.return_value = (
+        "neondb",
+        "public",
+        '"$user", public',
+        True,
+        True,
+    )
+    revision_result = MagicMock()
+    revision_result.scalars.return_value.all.return_value = ["c71d9f2a840e"]
+    columns_result = MagicMock()
+    expected = sorted(worker.EXPECTED_DISPATCH_JOB_COLUMNS)
+    columns_result.scalars.return_value.all.return_value = expected
+    connection.execute.side_effect = [identity, revision_result, columns_result]
+
+    worker.log_database_schema_diagnostic(engine)
+
+    assert "database_name=neondb" in caplog.text
+    assert "schema=public" in caplog.text
+    assert "search_path=\"$user\", public" in caplog.text
+    assert "alembic_revision=c71d9f2a840e" in caplog.text
+    assert "dispatch_jobs_exists=True" in caplog.text
+    assert "all_expected_columns_exist=True" in caplog.text
+    for column in expected:
+        assert column in caplog.text
+    assert "DATABASE_URL" not in caplog.text
+    assert "password" not in caplog.text.casefold()
+    connection.exec_driver_sql.assert_called_once_with("SET TRANSACTION READ ONLY")
+
+
+def test_startup_diagnostic_failure_logs_only_error_type_and_sqlstate(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    class FakeDriverError(Exception):
+        sqlstate = "42P01"
+
+    engine = MagicMock()
+    engine.connect.side_effect = ProgrammingError(
+        "sensitive connection or SQL details",
+        {},
+        FakeDriverError("sensitive driver details"),
+    )
+
+    worker.log_database_schema_diagnostic(engine)
+
+    assert "error_type=ProgrammingError" in caplog.text
+    assert "sqlstate=42P01" in caplog.text
+    assert "sensitive connection or SQL details" not in caplog.text
+    assert "sensitive driver details" not in caplog.text
+
+
+def test_worker_runs_schema_diagnostic_once_at_startup(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    diagnostic = MagicMock()
+    redis = MagicMock()
+    monkeypatch.setattr(worker, "log_database_schema_diagnostic", diagnostic)
+    monkeypatch.setattr(worker, "get_redis_client", lambda: redis)
+    monkeypatch.setattr(worker.engine, "dispose", MagicMock())
+    stop = Event()
+    stop.set()
+
+    worker.run_worker(stop)
+
+    diagnostic.assert_called_once_with(worker.engine)
+    redis.close.assert_called_once_with()

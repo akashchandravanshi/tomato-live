@@ -9,7 +9,8 @@ from threading import Event
 from types import FrameType
 from typing import Callable
 
-from sqlalchemy import select
+from sqlalchemy import select, text
+from sqlalchemy.engine import Engine
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session, sessionmaker
 
@@ -47,6 +48,20 @@ MAX_OFFER_ATTEMPTS = 100
 WORKER_POLL_SECONDS = 1
 FAILURE_BACKOFF_BASE_SECONDS = 1
 FAILURE_BACKOFF_MAX_SECONDS = 300
+EXPECTED_DISPATCH_JOB_COLUMNS = frozenset(
+    {
+        "id",
+        "order_id",
+        "status",
+        "attempt_count",
+        "retry_count",
+        "failure_count",
+        "failure_reason",
+        "next_attempt_at",
+        "created_at",
+        "updated_at",
+    }
+)
 
 
 class DispatchWorkerPersistenceError(RuntimeError):
@@ -289,8 +304,9 @@ def process_due_jobs(
                 # record to update. Log only a safe exception class.
                 logger.error(
                     "Dispatch worker failed before identifying a job "
-                    "(error_type=%s).",
+                    "(error_type=%s, sqlstate=%s).",
                     _safe_error_type(failure),
+                    _safe_sqlstate(failure),
                 )
                 break
 
@@ -310,9 +326,10 @@ def process_due_jobs(
             except Exception as error:
                 logger.error(
                     "Dispatch worker could not persist failure state "
-                    "(job_id=%s, error_type=%s).",
+                    "(job_id=%s, error_type=%s, sqlstate=%s).",
                     job_id,
                     _safe_error_type(error),
+                    _safe_sqlstate(error),
                 )
             continue
 
@@ -346,10 +363,32 @@ def _safe_failure_reason(error: Exception) -> str:
 
 def _safe_error_type(error: Exception) -> str:
     """Expose the underlying exception class without logging its message."""
+    return type(_root_exception(error)).__name__
+
+
+def _safe_sqlstate(error: Exception) -> str:
+    """Return only a validated five-character PostgreSQL SQLSTATE code."""
+    root = _root_exception(error)
+    driver_error = getattr(root, "orig", root)
+    sqlstate = getattr(driver_error, "sqlstate", None) or getattr(
+        driver_error, "pgcode", None
+    )
+    if (
+        isinstance(sqlstate, str)
+        and len(sqlstate) == 5
+        and sqlstate.isascii()
+        and sqlstate.isalnum()
+    ):
+        return sqlstate.upper()
+    return "UNAVAILABLE"
+
+
+def _root_exception(error: Exception) -> Exception:
+    """Unwrap only the worker's known safe persistence wrapper."""
     cause = error.__cause__
     if isinstance(error, DispatchWorkerPersistenceError) and cause is not None:
-        return type(cause).__name__
-    return type(error).__name__
+        return cause
+    return error
 
 
 def _record_job_failure(
@@ -404,6 +443,7 @@ def _record_job_failure(
 def run_worker(stop_event: Event | None = None) -> None:
     """Run as a separate process with process-local DB and Redis pools."""
     stop = stop_event or Event()
+    log_database_schema_diagnostic(engine)
 
     try:
         while not stop.is_set():
@@ -412,8 +452,9 @@ def run_worker(stop_event: Event | None = None) -> None:
             except (DispatchWorkerPersistenceError, TrackingUnavailableError) as error:
                 logger.warning(
                     "Dispatch worker operation failed; jobs remain retryable "
-                    "(error_type=%s).",
+                    "(error_type=%s, sqlstate=%s).",
                     _safe_error_type(error),
+                    _safe_sqlstate(error),
                 )
                 processed = 0
             except Exception as error:
@@ -438,6 +479,81 @@ def run_worker(stop_event: Event | None = None) -> None:
             )
 
         engine.dispose()
+
+
+def log_database_schema_diagnostic(db_engine: Engine) -> None:
+    """Log one read-only schema snapshot without exposing connection details."""
+    try:
+        with db_engine.connect() as connection:
+            with connection.begin():
+                connection.exec_driver_sql("SET TRANSACTION READ ONLY")
+                identity = connection.execute(
+                    text(
+                        "SELECT current_database(), current_schema(), "
+                        "current_setting('search_path'), "
+                        "to_regclass('public.alembic_version') IS NOT NULL, "
+                        "to_regclass('public.dispatch_jobs') IS NOT NULL"
+                    )
+                ).one()
+                database_name, schema_name, search_path, has_revision_table, jobs_exist = identity
+
+                revisions: list[str] = []
+                if has_revision_table:
+                    revisions = list(
+                        connection.execute(
+                            text(
+                                "SELECT version_num FROM public.alembic_version "
+                                "ORDER BY version_num"
+                            )
+                        ).scalars().all()
+                    )
+
+                job_columns: list[str] = []
+                if jobs_exist:
+                    job_columns = list(
+                        connection.execute(
+                            text(
+                                "SELECT column_name "
+                                "FROM information_schema.columns "
+                                "WHERE table_schema = 'public' "
+                                "AND table_name = 'dispatch_jobs' "
+                                "ORDER BY ordinal_position"
+                            )
+                        ).scalars().all()
+                    )
+
+        existing = set(job_columns)
+        missing = sorted(EXPECTED_DISPATCH_JOB_COLUMNS - existing)
+        logger.info(
+            "Worker database schema diagnostic: database_name=%s schema=%s "
+            "search_path=%s alembic_revision=%s dispatch_jobs_exists=%s "
+            "dispatch_jobs_columns=%s all_expected_columns_exist=%s "
+            "missing_columns=%s",
+            _safe_metadata_text(database_name),
+            _safe_metadata_text(schema_name),
+            _safe_metadata_text(search_path),
+            _safe_metadata_text(",".join(revisions) if revisions else "unavailable"),
+            bool(jobs_exist),
+            sorted(_safe_metadata_text(column) for column in job_columns),
+            not missing,
+            missing,
+        )
+    except Exception as error:
+        logger.error(
+            "Worker database schema diagnostic failed "
+            "(error_type=%s, sqlstate=%s).",
+            _safe_error_type(error),
+            _safe_sqlstate(error),
+        )
+
+
+def _safe_metadata_text(value: object) -> str:
+    """Keep database metadata on one bounded log line."""
+    value_text = str(value)
+    return "".join(
+        character if character.isprintable() and character not in "\r\n" else "?"
+        for character in value_text
+    )[:256]
 
 
 def _find_nearby_rider_ids(latitude: float, longitude: float) -> list[int]:
@@ -471,8 +587,10 @@ def _rollback_safely(db: Session) -> None:
         db.rollback()
     except SQLAlchemyError as error:
         logger.error(
-            "Dispatch worker database rollback failed (error_type=%s).",
-            type(error).__name__,
+            "Dispatch worker database rollback failed "
+            "(error_type=%s, sqlstate=%s).",
+            _safe_error_type(error),
+            _safe_sqlstate(error),
         )
 
 
@@ -484,6 +602,7 @@ def _as_utc(value: datetime) -> datetime:
 
 def main() -> None:
     """CLI entry point: ``python -m app.modules.dispatch.worker``."""
+    logging.basicConfig(level=logging.INFO)
     stop = Event()
 
     def request_stop(_: int, __: FrameType | None) -> None:
