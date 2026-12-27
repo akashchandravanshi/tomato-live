@@ -18,7 +18,11 @@ from app.models.rider import Rider
 from app.models.rider_offer import RiderOffer
 from app.models.user import User
 from app.modules.dispatch import worker
-from app.modules.dispatch.worker import process_due_jobs, process_one_due_job
+from app.modules.dispatch.worker import (
+    DispatchWorkerPersistenceError,
+    process_due_jobs,
+    process_one_due_job,
+)
 from app.modules.tracking.service import TrackingUnavailableError
 
 
@@ -402,6 +406,7 @@ def test_repeated_failures_move_job_to_terminal_failed_state(
 
 def test_failure_recording_error_rolls_back_and_does_not_block_next_job(
     dispatch_world: tuple[Session, Engine, int, int, int, int],
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     db, engine, first_order_id, restaurant_id, rider_id, _ = dispatch_world
     second_order_id = _add_second_ready_order(db, restaurant_id)
@@ -409,7 +414,7 @@ def test_failure_recording_error_rolls_back_and_does_not_block_next_job(
 
     def fail_failure_recording(session: Session) -> None:
         if session.info.get("dispatch_failure_recording"):
-            raise RuntimeError("simulated failure-state persistence error")
+            raise RuntimeError("sensitive failure-record detail")
 
     event.listen(Session, "before_commit", fail_failure_recording)
     try:
@@ -442,6 +447,8 @@ def test_failure_recording_error_rolls_back_and_does_not_block_next_job(
     assert failed_job.failure_count == 0
     assert failed_job.failure_reason is None
     assert second_offer is not None
+    assert "sensitive failure-record detail" not in caplog.text
+    assert "error_type=RuntimeError" in caplog.text
 
 
 def test_worker_rechecks_location_freshness_before_offer_creation(
@@ -457,3 +464,16 @@ def test_worker_rechecks_location_freshness_before_offer_creation(
 
     offer = db.scalar(select(RiderOffer).where(RiderOffer.order_id == order_id))
     assert offer is not None and offer.rider_id == fresh_rider_id
+
+
+def test_safe_error_type_keeps_database_category_without_exception_text() -> None:
+    try:
+        raise ValueError("sensitive parameter detail")
+    except ValueError as cause:
+        try:
+            raise DispatchWorkerPersistenceError(
+                "Dispatch job database transaction failed."
+            ) from cause
+        except DispatchWorkerPersistenceError as wrapped:
+            assert worker._safe_error_type(wrapped) == "ValueError"
+            assert "sensitive parameter detail" not in worker._safe_error_type(wrapped)

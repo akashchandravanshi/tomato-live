@@ -146,9 +146,9 @@ A Docker image and Render Blueprint are included:
 - `Dockerfile`
 - `render.yaml`
 
-The Blueprint defines two independent services from the same image: a public API web service and a persistent dispatch worker. Configure `DATABASE_URL`, `REDIS_URL`, `JWT_SECRET_KEY`, and `PAYMENT_WEBHOOK_SECRET` as provider secrets. The evaluator API service has `EVAL_HOOKS_ENABLED=true`.
+The Free-plan Blueprint defines one public web service. Its container supervisor starts exactly one API process and one dispatch worker process. Configure `DATABASE_URL`, `REDIS_URL`, `JWT_SECRET_KEY`, and `PAYMENT_WEBHOOK_SECRET` as provider secrets. The evaluator API service has `EVAL_HOOKS_ENABLED=true`.
 
-The worker must be a continuously running service; a sleeping/free web instance is not a substitute for a persistent background worker. Check provider pricing and service limits before provisioning. Apply `alembic upgrade head` once as a controlled deployment step before routing evaluator traffic.
+This combined arrangement fits the Free plan but is not continuously available: when Render spins down an inactive Free web service, both the API and dispatch worker stop. Requests can incur cold-start delay, and dispatch jobs wait in PostgreSQL until the container wakes. Use a paid always-on web service or separate persistent worker for reliable continuous dispatch. Apply `alembic upgrade head` once as a controlled deployment step before routing evaluator traffic.
 
 ## Security notes
 

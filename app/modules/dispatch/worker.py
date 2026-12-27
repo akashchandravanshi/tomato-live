@@ -83,6 +83,7 @@ def process_one_due_job(
         )
         if exclude_job_ids:
             due_jobs = due_jobs.where(DispatchJob.id.not_in(exclude_job_ids))
+
         job = db.scalar(
             due_jobs
             .order_by(DispatchJob.next_attempt_at, DispatchJob.id)
@@ -91,6 +92,7 @@ def process_one_due_job(
         )
         if job is None:
             return False
+
         if on_job_claimed is not None:
             on_job_claimed(job)
 
@@ -127,6 +129,7 @@ def process_one_due_job(
                 job.updated_at = current_time
                 db.commit()
                 return True
+
             pending_offer.status = "EXPIRED"
             pending_offer.responded_at = current_time
 
@@ -142,9 +145,9 @@ def process_one_due_job(
             return True
 
         find_ids = nearby_rider_ids or _find_nearby_rider_ids
-        ordered_ids = list(dict.fromkeys(
-            find_ids(restaurant.latitude, restaurant.longitude)
-        ))
+        ordered_ids = list(
+            dict.fromkeys(find_ids(restaurant.latitude, restaurant.longitude))
+        )
         if not ordered_ids:
             _defer_or_exhaust(job, current_time)
             db.commit()
@@ -158,7 +161,8 @@ def process_one_due_job(
             ).all()
         )
         untried_ids = [
-            rider_id for rider_id in ordered_ids if rider_id not in previously_offered
+            rider_id for rider_id in ordered_ids
+            if rider_id not in previously_offered
         ]
         if not untried_ids:
             _exhaust(job, current_time)
@@ -182,11 +186,14 @@ def process_one_due_job(
         freshness_check = location_is_fresh
         if freshness_check is None and nearby_rider_ids is None:
             freshness_check = is_rider_location_fresh
+
         for rider_id in ordered_ids:
             if rider_id not in eligible_ids or (
-                freshness_check is not None and not freshness_check(rider_id)
+                freshness_check is not None
+                and not freshness_check(rider_id)
             ):
                 continue
+
             try:
                 create_rider_offer_in_transaction(
                     db,
@@ -205,7 +212,11 @@ def process_one_due_job(
                 # Candidate eligibility can change between the query and row
                 # lock. Try the next fresh, untried rider in GEO distance order.
                 continue
-            except (OrderAlreadyAssignedError, OrderNotFoundError, OrderNotReadyForOfferError):
+            except (
+                OrderAlreadyAssignedError,
+                OrderNotFoundError,
+                OrderNotReadyForOfferError,
+            ):
                 raise
             else:
                 job.attempt_count += 1
@@ -221,12 +232,17 @@ def process_one_due_job(
         _defer_or_exhaust(job, current_time)
         db.commit()
         return True
+
     except TrackingUnavailableError:
         _rollback_safely(db)
         raise
-    except SQLAlchemyError:
+    except SQLAlchemyError as error:
         _rollback_safely(db)
-        raise DispatchWorkerPersistenceError from None
+        # Preserve the database exception as the cause. This is essential for
+        # diagnosing schema, SQL, connection, and transaction failures.
+        raise DispatchWorkerPersistenceError(
+            "Dispatch job database transaction failed."
+        ) from error
     except Exception:
         _rollback_safely(db)
         raise
@@ -241,12 +257,17 @@ def process_due_jobs(
     now: datetime | None = None,
 ) -> int:
     """Process a batch independently, recording failures in fresh sessions."""
+    if batch_size < 1:
+        raise ValueError("batch_size must be at least 1.")
+
     processed = 0
     failed_job_ids: set[int] = set()
+
     for _ in range(batch_size):
         claim: list[tuple[int, tuple[object, ...]]] = []
         failure: Exception | None = None
         did_process = False
+
         with session_factory() as db:
             try:
                 did_process = process_one_due_job(
@@ -264,10 +285,18 @@ def process_due_jobs(
 
         if failure is not None:
             if not claim:
-                logger.warning("dispatch worker failed before identifying a job")
+                # No job row was identified, so there is no safe per-job retry
+                # record to update. Log only a safe exception class.
+                logger.error(
+                    "Dispatch worker failed before identifying a job "
+                    "(error_type=%s).",
+                    _safe_error_type(failure),
+                )
                 break
+
             job_id, snapshot = claim[0]
             failed_job_ids.add(job_id)
+
             try:
                 recorded = _record_job_failure(
                     session_factory,
@@ -279,17 +308,19 @@ def process_due_jobs(
                 if recorded:
                     processed += 1
             except Exception as error:
-                # The original job transaction was rolled back. If recording
-                # also fails, leave the job untouched and continue this batch.
-                logger.warning(
-                    "dispatch worker could not persist job failure state (%s)",
-                    type(error).__name__,
+                logger.error(
+                    "Dispatch worker could not persist failure state "
+                    "(job_id=%s, error_type=%s).",
+                    job_id,
+                    _safe_error_type(error),
                 )
             continue
 
         if not did_process:
             break
+
         processed += 1
+
     return processed
 
 
@@ -311,6 +342,14 @@ def _safe_failure_reason(error: Exception) -> str:
     if isinstance(error, TrackingUnavailableError):
         return "LOCATION_UNAVAILABLE"
     return "UNEXPECTED_ERROR"
+
+
+def _safe_error_type(error: Exception) -> str:
+    """Expose the underlying exception class without logging its message."""
+    cause = error.__cause__
+    if isinstance(error, DispatchWorkerPersistenceError) and cause is not None:
+        return type(cause).__name__
+    return type(error).__name__
 
 
 def _record_job_failure(
@@ -342,17 +381,21 @@ def _record_job_failure(
             job.failure_count += 1
             job.failure_reason = reason
             job.updated_at = now
+
             if job.failure_count >= get_dispatch_job_max_failures():
                 job.status = "FAILED"
             else:
                 delay = min(
                     FAILURE_BACKOFF_MAX_SECONDS,
-                    FAILURE_BACKOFF_BASE_SECONDS * 2 ** (job.failure_count - 1),
+                    FAILURE_BACKOFF_BASE_SECONDS
+                    * 2 ** (job.failure_count - 1),
                 )
                 job.status = "WAITING"
                 job.next_attempt_at = now + timedelta(seconds=delay)
+
             db.commit()
             return True
+
         except Exception:
             _rollback_safely(db)
             raise
@@ -361,23 +404,39 @@ def _record_job_failure(
 def run_worker(stop_event: Event | None = None) -> None:
     """Run as a separate process with process-local DB and Redis pools."""
     stop = stop_event or Event()
+
     try:
         while not stop.is_set():
             try:
                 processed = process_due_jobs(batch_size=25)
-            except (DispatchWorkerPersistenceError, TrackingUnavailableError):
-                logger.warning("dispatch worker operation failed; job remains retryable")
+            except (DispatchWorkerPersistenceError, TrackingUnavailableError) as error:
+                logger.warning(
+                    "Dispatch worker operation failed; jobs remain retryable "
+                    "(error_type=%s).",
+                    _safe_error_type(error),
+                )
                 processed = 0
-            except Exception:
-                logger.warning("dispatch worker encountered an unexpected failure")
+            except Exception as error:
+                logger.error(
+                    "Dispatch worker encountered an unexpected failure "
+                    "(error_type=%s).",
+                    _safe_error_type(error),
+                )
                 processed = 0
+
             if processed == 0:
                 stop.wait(WORKER_POLL_SECONDS)
+
     finally:
         try:
             get_redis_client().close()
-        except Exception:
-            logger.warning("dispatch worker could not close its Redis client cleanly")
+        except Exception as error:
+            logger.warning(
+                "Dispatch worker could not close its Redis client cleanly "
+                "(error_type=%s).",
+                type(error).__name__,
+            )
+
         engine.dispose()
 
 
@@ -396,6 +455,7 @@ def _defer_or_exhaust(job: DispatchJob, now: datetime) -> None:
     if job.retry_count >= MAX_NO_CANDIDATE_RETRIES:
         _exhaust(job, now)
         return
+
     job.status = "WAITING"
     job.next_attempt_at = now + timedelta(seconds=NO_CANDIDATE_RETRY_SECONDS)
     job.updated_at = now
@@ -409,8 +469,11 @@ def _exhaust(job: DispatchJob, now: datetime) -> None:
 def _rollback_safely(db: Session) -> None:
     try:
         db.rollback()
-    except SQLAlchemyError:
-        pass
+    except SQLAlchemyError as error:
+        logger.error(
+            "Dispatch worker database rollback failed (error_type=%s).",
+            type(error).__name__,
+        )
 
 
 def _as_utc(value: datetime) -> datetime:
@@ -429,6 +492,7 @@ def main() -> None:
     signal.signal(signal.SIGINT, request_stop)
     if hasattr(signal, "SIGTERM"):
         signal.signal(signal.SIGTERM, request_stop)
+
     run_worker(stop)
 
 
